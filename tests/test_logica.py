@@ -56,3 +56,13 @@ def test_perft_kiwipete_roque_en_passant_promocao():
 def test_perft_posicao_3():
     jogo = carregar_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - -")
     assert [perft(jogo, d) for d in (1, 2, 3, 4)] == [14, 191, 2812, 43238]
+
+
+def test_fen_e_uci():
+    jogo = Jogo()
+    assert jogo.fen() == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+    jogo.jogar(jogo.lance_de_uci("e2e4"))
+    assert jogo.fen() == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+    assert jogo.comando_posicao_uci().endswith("moves e2e4")
+    jogo.desfazer()
+    assert jogo.lances == [] and "moves" not in jogo.comando_posicao_uci()

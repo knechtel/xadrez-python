@@ -34,6 +34,10 @@ class Lance:
     roque: bool = False
     en_passant: bool = False
 
+    def uci(self) -> str:
+        """Lance no formato UCI usado pelo Stockfish, ex.: e2e4, e7e8q."""
+        return nome_casa(*self.de) + nome_casa(*self.para) + (self.promocao or "").lower()
+
 
 class Jogo:
     """Estado da partida. Linha 0 = oitava fileira (lado das pretas)."""
@@ -53,9 +57,44 @@ class Jogo:
         self.meio_lances = 0  # para a regra dos 50 lances
         self.historico: list[dict] = []  # estados anteriores (para desfazer)
         self.notacao: list[str] = []
+        self.lances: list[Lance] = []  # lances jogados, em ordem
         self.ultimo_lance: Lance | None = None
         self.posicoes: dict[str, int] = {}
         self._registrar_posicao()
+        self.fen_inicial = self.fen()
+
+    # --------------------------------------------------------------------- FEN
+    def fen(self) -> str:
+        linhas = []
+        for linha in self.tabuleiro:
+            s, vazias = "", 0
+            for p in linha:
+                if p is None:
+                    vazias += 1
+                    continue
+                if vazias:
+                    s, vazias = s + str(vazias), 0
+                s += p[1] if p[0] == BRANCO else p[1].lower()
+            linhas.append(s + (str(vazias) if vazias else ""))
+        roques = "".join(
+            letra for cor, lado, letra in ((BRANCO, "K", "K"), (BRANCO, "Q", "Q"), (PRETO, "K", "k"), (PRETO, "Q", "q"))
+            if self.roques[cor][lado]
+        ) or "-"
+        ep = nome_casa(*self.casa_en_passant) if self.casa_en_passant else "-"
+        return f"{'/'.join(linhas)} {self.vez} {roques} {ep} {self.meio_lances} {len(self.lances) // 2 + 1}"
+
+    def comando_posicao_uci(self) -> str:
+        """Comando 'position' com o histórico completo (o Stockfish vê repetições)."""
+        cmd = f"position fen {self.fen_inicial}"
+        if self.lances:
+            cmd += " moves " + " ".join(m.uci() for m in self.lances)
+        return cmd
+
+    def lance_de_uci(self, texto: str) -> Lance | None:
+        for m in self.todos_lances_legais():
+            if m.uci() == texto:
+                return m
+        return None
 
     # ------------------------------------------------------------------ ataques
     def casa_atacada(self, l: int, c: int, por: str, tab=None) -> bool:
@@ -245,6 +284,7 @@ class Jogo:
         for k, v in estado.items():
             setattr(self, k, v)
         self.notacao.pop()
+        self.lances.pop()
         return True
 
     def jogar(self, lance: Lance) -> None:
@@ -280,6 +320,7 @@ class Jogo:
         if self.em_xeque():
             san += "#" if not self.todos_lances_legais() else "+"
         self.notacao.append(san)
+        self.lances.append(lance)
 
     def _registrar_posicao(self) -> None:
         chave = str(self.tabuleiro) + self.vez + str(self.roques) + str(self.casa_en_passant)

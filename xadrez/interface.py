@@ -7,6 +7,7 @@ import math
 import pygame
 
 from .logica import BRANCO, COLUNAS, PRETO, Jogo, Lance
+from .stockfish import Pedido, Stockfish, encontrar_stockfish
 
 CASA = 80
 TAB = CASA * 8
@@ -26,6 +27,7 @@ MARCA_LANCE = (20, 85, 30, 120)
 MARCA_HOVER = (20, 85, 30, 60)
 SETA_BRANCAS = (40, 110, 220, 110)
 SETA_PRETAS = (220, 80, 40, 110)
+SETA_DICA = (30, 160, 60, 190)
 
 SIMBOLO_CHEIO = {"K": "♚", "Q": "♛", "R": "♜", "B": "♝", "N": "♞", "P": "♟"}
 SIMBOLO_CONTORNO = {"K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙"}
@@ -54,9 +56,27 @@ class Interface:
         self.fonte_pequena = carregar_fonte(["dejavusans"], 14)
         self.sprites = self._criar_sprites(CASA)
         self.sprites_promo = self._criar_sprites(int(CASA * 0.9))
-        self.reiniciar()
         self.invertido = False
         self.mostrar_todos = False
+
+        # Stockfish
+        self.engine: Stockfish | None = None
+        self.erro_engine: str | None = None
+        caminho = encontrar_stockfish()
+        if caminho:
+            try:
+                self.engine = Stockfish(caminho)
+            except Exception as e:  # noqa: BLE001
+                self.erro_engine = f"Erro ao iniciar: {e}"
+        else:
+            self.erro_engine = "Stockfish não encontrado"
+        self.lado_engine: str | None = None  # cor que o Stockfish joga (None = ninguém)
+        self.nivel = 10  # Skill Level 0-20
+        self.mostrar_dica = False
+        self.id_pedido = 0
+        self.chave_pedida = None
+        self.versao = 0
+        self.reiniciar()
 
     # ------------------------------------------------------------------ setup
     def reiniciar(self) -> None:
@@ -67,6 +87,12 @@ class Interface:
         self.pos_mouse = (0, 0)
         self.promocao_pendente: list[Lance] | None = None
         self.fim: str | None = None
+        self.avaliacao: tuple[int | None, int | None] | None = None  # (centipeões, mate)
+        self.posicao_mudou()
+
+    def posicao_mudou(self) -> None:
+        self.versao += 1
+        self.melhor_lance: Lance | None = None
 
     def _criar_sprites(self, tam: int) -> dict[str, pygame.Surface]:
         fonte = carregar_fonte(FONTES_PECAS, int(tam * 0.8))
@@ -129,12 +155,55 @@ class Interface:
     def executar(self, lance: Lance) -> None:
         self.jogo.jogar(lance)
         self.fim = self.jogo.status()
+        self.posicao_mudou()
 
     def desfazer(self) -> None:
         self.promocao_pendente = None
         self.limpar_selecao()
         if self.jogo.desfazer():
+            # contra o Stockfish, volta até ser a vez do jogador humano
+            if self.lado_engine == self.jogo.vez and self.jogo.lances:
+                self.jogo.desfazer()
             self.fim = self.jogo.status()
+            self.posicao_mudou()
+
+    # ---------------------------------------------------------------- engine
+    def vez_da_engine(self) -> bool:
+        return self.engine is not None and self.lado_engine == self.jogo.vez and not self.fim
+
+    def atualizar_engine(self) -> None:
+        if not self.engine:
+            return
+        if self.engine.erro:
+            self.erro_engine = self.engine.erro
+            self.engine = None
+            self.lado_engine = None
+            return
+        while (res := self.engine.resultado()) is not None:
+            if res.versao != self.id_pedido:
+                continue  # resposta para uma posição/configuração antiga
+            if res.cp is not None or res.mate is not None:
+                self.avaliacao = (res.cp, res.mate)
+            lance = self.jogo.lance_de_uci(res.melhor) if res.melhor else None
+            if res.jogar and lance and self.vez_da_engine():
+                self.executar(lance)
+            else:
+                self.melhor_lance = lance
+        if self.fim:
+            return
+        jogar = self.vez_da_engine()
+        chave = (self.versao, jogar, self.nivel if jogar else 20)
+        if chave != self.chave_pedida and not self.promocao_pendente:
+            self.chave_pedida = chave
+            self.id_pedido += 1
+            self.engine.pedir(Pedido(
+                versao=self.id_pedido,
+                posicao=self.jogo.comando_posicao_uci(),
+                vez_brancas=self.jogo.vez == BRANCO,
+                jogar=jogar,
+                nivel=self.nivel if jogar else 20,
+                tempo_ms=200 + 40 * self.nivel if jogar else 600,
+            ))
 
     def retangulos_promocao(self) -> list[tuple[pygame.Rect, Lance]]:
         lances = self.promocao_pendente or []
@@ -157,7 +226,7 @@ class Interface:
                     break
             self.promocao_pendente = None
             return
-        if self.fim:
+        if self.fim or self.vez_da_engine():
             return
         casa = self.tela_para_casa(*pos)
         if casa is None:
@@ -202,6 +271,16 @@ class Interface:
             self.invertido = not self.invertido
         elif evento.key == pygame.K_t:
             self.mostrar_todos = not self.mostrar_todos
+        elif evento.key == pygame.K_s and self.engine:
+            ordem = [None, PRETO, BRANCO]
+            self.lado_engine = ordem[(ordem.index(self.lado_engine) + 1) % 3]
+            self.limpar_selecao()
+        elif evento.key == pygame.K_d:
+            self.mostrar_dica = not self.mostrar_dica
+        elif evento.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
+            self.nivel = min(20, self.nivel + 1)
+        elif evento.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+            self.nivel = max(0, self.nivel - 1)
         elif evento.key == pygame.K_ESCAPE:
             self.promocao_pendente = None
             self.limpar_selecao()
@@ -304,6 +383,29 @@ class Interface:
             sprite = self.sprites_promo[cor + lance.promocao]
             self.tela.blit(sprite, sprite.get_rect(center=rect.center))
 
+    def texto_avaliacao(self) -> str:
+        if not self.avaliacao:
+            return "..."
+        cp, mate = self.avaliacao
+        if mate is not None:
+            return f"M{mate}" if mate > 0 else f"-M{-mate}"
+        return f"{cp / 100:+.2f}"
+
+    def desenhar_barra_avaliacao(self, x: int, y: int, larg: int, alt: int) -> None:
+        """Barra horizontal: parte branca = vantagem das brancas."""
+        frac = 0.5
+        if self.avaliacao:
+            cp, mate = self.avaliacao
+            if mate is not None:
+                frac = 1.0 if mate > 0 else 0.0
+            else:
+                frac = 1 / (1 + math.exp(-cp / 250))
+        pygame.draw.rect(self.tela, (25, 25, 25), (x, y, larg, alt), border_radius=4)
+        pygame.draw.rect(self.tela, (240, 240, 240), (x, y, int(larg * frac), alt),
+                         border_radius=4)
+        pygame.draw.line(self.tela, (200, 60, 60), (x + larg // 2, y), (x + larg // 2, y + alt - 1))
+        pygame.draw.rect(self.tela, (90, 90, 90), (x, y, larg, alt), 1, border_radius=4)
+
     def desenhar_painel(self) -> None:
         x0 = TAB
         pygame.draw.rect(self.tela, COR_PAINEL, (x0, 0, PAINEL, ALTURA))
@@ -324,14 +426,49 @@ class Interface:
             for linha in self._quebrar(msg, self.fonte, PAINEL - 40):
                 self.tela.blit(self.fonte.render(linha, True, cor), (x0 + 20, y))
                 y += 24
+
+        # --- Stockfish
+        y += 6
+        pygame.draw.line(self.tela, (70, 70, 70), (x0 + 15, y), (x0 + PAINEL - 15, y))
         y += 10
+        if not self.engine:
+            self.tela.blit(self.fonte_pequena.render(self.erro_engine or "", True, (255, 130, 130)),
+                           (x0 + 20, y))
+            y += 22
+        else:
+            if self.lado_engine is None:
+                modo = "Stockfish: desligado"
+            else:
+                lado = "Brancas" if self.lado_engine == BRANCO else "Pretas"
+                modo = f"Stockfish joga de {lado}"
+            self.tela.blit(self.fonte_pequena.render(modo, True, COR_TEXTO), (x0 + 20, y))
+            y += 20
+            info = f"Nível {self.nivel}/20"
+            if self.vez_da_engine():
+                info += "  ·  pensando..."
+            self.tela.blit(self.fonte_pequena.render(info, True, COR_TEXTO_FRACO), (x0 + 20, y))
+            y += 24
+            txt = self.fonte.render(self.texto_avaliacao(), True, COR_TEXTO)
+            self.desenhar_barra_avaliacao(x0 + 20, y + 4, PAINEL - 110, 14)
+            self.tela.blit(txt, (x0 + PAINEL - 80, y))
+            y += 28
         pygame.draw.line(self.tela, (70, 70, 70), (x0 + 15, y), (x0 + PAINEL - 15, y))
         y += 10
 
         # lista de lances (mostra os mais recentes que couberem)
-        ajuda_y = ALTURA - 150
+        ajuda = [
+            "Clique ou arraste para mover",
+            f"T  todos os lances: {'ligado' if self.mostrar_todos else 'desligado'}",
+            f"D  dica do Stockfish: {'ligada' if self.mostrar_dica else 'desligada'}",
+            "S  escolher o lado do Stockfish",
+            "+/-  nível do Stockfish",
+            "U  desfazer   F  girar tabuleiro",
+            "R  nova partida",
+        ]
+        passo_ajuda = 21
+        ajuda_y = ALTURA - len(ajuda) * passo_ajuda - 6
         altura_linha = 22
-        cabem = max(1, (ajuda_y - y - 10) // altura_linha)
+        cabem = max(1, (ajuda_y - y - 16) // altura_linha)
         notacao = self.jogo.notacao
         pares = [(i // 2 + 1, notacao[i], notacao[i + 1] if i + 1 < len(notacao) else "")
                  for i in range(0, len(notacao), 2)]
@@ -341,18 +478,11 @@ class Interface:
             self.tela.blit(self.fonte.render(p, True, COR_TEXTO), (x0 + 160, y))
             y += altura_linha
 
-        ajuda = [
-            "Clique ou arraste para mover",
-            f"T  todos os lances: {'ligado' if self.mostrar_todos else 'desligado'}",
-            "U  desfazer lance",
-            "F  girar tabuleiro",
-            "R  nova partida",
-        ]
         y = ajuda_y
-        pygame.draw.line(self.tela, (70, 70, 70), (x0 + 15, y - 10), (x0 + PAINEL - 15, y - 10))
+        pygame.draw.line(self.tela, (70, 70, 70), (x0 + 15, y - 8), (x0 + PAINEL - 15, y - 8))
         for linha in ajuda:
             self.tela.blit(self.fonte_pequena.render(linha, True, COR_TEXTO_FRACO), (x0 + 20, y))
-            y += 26
+            y += passo_ajuda
 
     @staticmethod
     def _quebrar(texto: str, fonte: pygame.font.Font, largura: int) -> list[str]:
@@ -377,7 +507,7 @@ class Interface:
         camada = pygame.Surface((TAB, TAB), pygame.SRCALPHA)
         if self.selecionada:
             self.desenhar_marcas(camada, self.lances_sel, MARCA_LANCE)
-        elif not self.fim and not self.promocao_pendente:
+        elif not self.fim and not self.promocao_pendente and not self.vez_da_engine():
             # passar o mouse sobre uma peça mostra os lances dela
             casa = self.tela_para_casa(*self.pos_mouse)
             if casa:
@@ -391,6 +521,12 @@ class Interface:
             self.desenhar_todos_lances(camada)
             self.tela.blit(camada, (0, 0))
 
+        if self.mostrar_dica and self.melhor_lance and not self.fim and not self.vez_da_engine():
+            camada = pygame.Surface((TAB, TAB), pygame.SRCALPHA)
+            m = self.melhor_lance
+            self.desenhar_seta(camada, self.centro(*m.de), self.centro(*m.para), SETA_DICA, 9)
+            self.tela.blit(camada, (0, 0))
+
         self.desenhar_promocao()
         self.desenhar_painel()
 
@@ -399,6 +535,8 @@ class Interface:
         while True:
             for evento in pygame.event.get():
                 if evento.type == pygame.QUIT:
+                    if self.engine:
+                        self.engine.fechar()
                     pygame.quit()
                     return
                 if evento.type == pygame.MOUSEMOTION:
@@ -410,6 +548,7 @@ class Interface:
                     self.clique_up(evento.pos)
                 elif evento.type == pygame.KEYDOWN:
                     self.tecla(evento)
+            self.atualizar_engine()
             self.desenhar()
             pygame.display.flip()
             self.relogio.tick(60)
